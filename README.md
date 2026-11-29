@@ -29,8 +29,8 @@ agreement and the lines unique to each engine so disagreements stay visible.
 |---|---|---|
 | `ocr_document` | **Indra OCR** (Datalab) | CPU/ONNX. Markdown, plain text, line boxes, layout blocks, reading order. |
 | `ocr_document_minicpm` | **MiniCPM-OCR 1.0** (OpenBMB) | Image → markdown via a llama.cpp server. |
-| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on the whole page, renders both candidates, scores with Jev, returns the winner. |
-| `ocr_regions` | Indra blocks + MiniCPM + **MiniCPM-OCR-Jev** | **Region-level**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles the winners in reading order. |
+| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on **every page**, renders both candidates, scores with Jev, returns the winner per page and an assembled document. |
+| `ocr_regions` | Indra blocks + MiniCPM + **MiniCPM-OCR-Jev** | **Region-level, every page**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles winners in reading order. |
 
 All tools take an **absolute path on the MCP host**. PDFs are supported by
 `ocr_document` and `ocr_consensus` (first page is scored).
@@ -168,11 +168,28 @@ Example on the invoice probe: the table block went to MiniCPM (`0.051` vs Indra
 `0.019`), the date block went to Indra, and the assembled markdown has a clean
 HTML table.
 
+## Tested: three-page mixed PDF
+
+A synthetic 3-page PDF (prose, table, formula) was run through both tools on
+the RX 9070 XT setup:
+
+| Tool | Time | Result |
+|---|---|---|
+| `ocr_consensus` (page-level) | **9.0 s** | All 3 pages correct: full prose, table with header row, formula as `\[ x^2 + y^2 = z^2 \]` and `\( A = \\pi * r^2 \)` |
+| `ocr_regions` (blocks) | **12.4 s** | Table data correct but header row missing; formula page garbled; one duplicated line |
+
+So for whole documents use `ocr_consensus`; use `ocr_regions` when you
+specifically want to compare candidates for table/field blocks.
+
 ## Limitations
 
 * Region-level scoring depends on Indra's block segmentation. Different layout
   detectors may produce different regions, and candidates must share the crop.
-* `ocr_regions` currently uses the first page of a PDF.
+  In the 3-page test, segmentation split the table header from its rows and
+  produced a garbled formula crop; page-level consensus handled all three pages
+  correctly.
+* Jev scores below 0.5 are flagged `needs_review`; low page-level scores can
+  still select the right text, as the page-level test showed.
 * Candidate rendering uses a plain white page and one font. Jev's scores depend
   on the render, so a different font stack changes scores.
 * The MCP server reads host paths. LibreChat uploads live inside its container;

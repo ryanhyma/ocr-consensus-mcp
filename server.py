@@ -207,16 +207,16 @@ def _render_candidate(text: str, width: int = 1000, height: int = 1400) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def _page_pil(path: str) -> Image.Image:
-    """First page/image as a PIL image."""
+def _page_pils(path: str) -> list[Image.Image]:
+    """All pages/images as PIL images (one entry per PDF page)."""
     if path.lower().endswith(
         (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
     ):
-        return Image.open(path).convert("RGB")
+        return [Image.open(path).convert("RGB")]
     import pypdfium2 as pdfium
 
     pdf = pdfium.PdfDocument(path)
-    return pdf[0].render(scale=2).to_pil().convert("RGB")
+    return [page.render(scale=2).to_pil().convert("RGB") for page in pdf]
 
 
 def _crop_b64(image: Image.Image, bbox: list[float], pad: int = 6) -> str:
@@ -233,93 +233,101 @@ def _crop_b64(image: Image.Image, bbox: list[float], pad: int = 6) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def _page_image(path: str) -> str:
-    """Base64 of the first page/image, without a data: prefix (Jev contract)."""
+def _page_b64_list(path: str) -> list[str]:
+    """Base64 of every page/image, without a data: prefix (Jev contract)."""
     if path.lower().endswith(
         (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
     ):
-        return base64.b64encode(open(path, "rb").read()).decode()
+        return [base64.b64encode(open(path, "rb").read()).decode()]
+    return [base64.b64encode(_pil_png(img)).decode() for img in _page_pils(path)]
 
-    import pypdfium2 as pdfium
 
-    pdf = pdfium.PdfDocument(path)
-    page = pdf[0]
+def _pil_png(image: Image.Image) -> bytes:
     buf = io.BytesIO()
-    page.render(scale=2).to_pil().save(buf, "PNG")
-    return base64.b64encode(buf.getvalue()).decode()
+    image.save(buf, "PNG")
+    return buf.getvalue()
 
 
 @mcp.tool()
 def ocr_consensus(path: str, mode: str = "auto") -> str:
-    """Run Indra + MiniCPM-OCR, score both candidates with Jev, return the winner.
+    """Run Indra + MiniCPM-OCR per page, score both candidates with Jev.
 
     Args:
         path: absolute path to an image or PDF on the MCP host.
         mode: Indra mode (auto | ocr | text).
 
-    Returns JSON with each engine's text, line agreement, Jev scores, the chosen
-    engine and its text. If the Jev service is unreachable, both texts are still
-    returned and `jev_scores.error` explains why the choice was not made.
+    Returns per-page models, Jev scores and the chosen text, plus an assembled
+    markdown document. Without Jev the texts are still returned.
     """
-    indra_payload = json.loads(ocr_document(path=path, mode=mode))
-    indra_text = "\n".join(page["markdown"] for page in indra_payload["pages"])
-    minicpm_text = ocr_document_minicpm(path=path)
+    payload = json.loads(ocr_document(path=path, mode=mode))
+    page_b64s = _page_b64_list(path)
+    pages = []
+    items = []
+    for idx, indra_page in enumerate(payload["pages"]):
+        indra_text = indra_page["markdown"]
+        image_b64 = page_b64s[idx] if idx < len(page_b64s) else page_b64s[-1]
+        mini_text = _clean_mini(_mini_ocr_b64(image_b64, DEFAULT_MINI_PROMPT), DEFAULT_MINI_PROMPT)
+        pages.append({"page": idx + 1, "indra": indra_text, "minicpm": mini_text})
+        items.append({"original_image": image_b64, "render_image": _render_candidate(indra_text), "ocr_text": indra_text})
+        items.append({"original_image": image_b64, "render_image": _render_candidate(mini_text), "ocr_text": mini_text})
 
-    a, b = _norm_lines(indra_text), _norm_lines(minicpm_text)
-    matcher = difflib.SequenceMatcher(None, a, b)
-    common: list[str] = []
-    for block in matcher.get_matching_blocks():
-        common.extend(b[block.b : block.b + block.size])
-    only_a = [line for line in a if line not in set(b)]
-    only_b = [line for line in b if line not in set(a)]
+    scores = [None] * len(items)
+    jev_error = None
+    if items:
+        try:
+            response = httpx.post(JEV_URL, json={"items": items}, timeout=300)
+            response.raise_for_status()
+            scores = [x.get("prob_1") for x in response.json().get("results", [])]
+        except Exception as exc:
+            jev_error = str(exc)[:200]
 
-    jev: dict | None = None
-    chosen: str | None = None
-    try:
-        original = _page_image(path)
-        body = {
-            "items": [
-                {
-                    "original_image": original,
-                    "render_image": _render_candidate(indra_text),
-                    "ocr_text": indra_text,
-                },
-                {
-                    "original_image": original,
-                    "render_image": _render_candidate(minicpm_text),
-                    "ocr_text": minicpm_text,
-                },
-            ]
-        }
-        response = httpx.post(JEV_URL, json=body, timeout=300)
-        response.raise_for_status()
-        scores = [item.get("prob_1") for item in response.json().get("results", [])]
-        jev = {"indra": scores[0], "minicpm": scores[1]}
-        if scores[0] is not None and scores[1] is not None:
-            chosen = "indra" if scores[0] >= scores[1] else "minicpm"
-    except Exception as exc:  # the engines still return useful text without Jev
-        jev = {"error": str(exc)[:200]}
-
-    texts = {"indra": indra_text, "minicpm": minicpm_text}
-    return json.dumps(
-        {
-            "path": path,
-            "models": texts,
+    out_pages = []
+    for i, page in enumerate(pages):
+        s_indra, s_mini = scores[2 * i], scores[2 * i + 1]
+        chosen = "indra"
+        if s_mini is not None and s_indra is not None and s_mini > s_indra:
+            chosen = "minicpm"
+        elif s_indra is None and s_mini is not None:
+            chosen = "minicpm"
+        a, b = _norm_lines(page["indra"]), _norm_lines(page["minicpm"])
+        matcher = difflib.SequenceMatcher(None, a, b)
+        out_pages.append({
+            **page,
             "agreement": round(matcher.ratio(), 3),
-            "consensus_lines": common,
-            "only_indra": only_a,
-            "only_minicpm": only_b,
-            "jev_scores": jev,
+            "jev_scores": {"indra": s_indra, "minicpm": s_mini},
             "chosen": chosen,
-            "chosen_text": texts.get(chosen) if chosen else None,
-            "note": (
-                "Jev scores whole-page candidates here. Region-level scoring "
-                "(layout crop -> candidates -> render -> score) is stricter."
-            ),
-        },
-        indent=2,
-        ensure_ascii=False,
-    )
+            "chosen_text": page[chosen],
+            "needs_review": s_indra is None or s_mini is None or max(s_indra, s_mini) < 0.5,
+        })
+
+    return json.dumps({
+        "path": path,
+        "pages": out_pages,
+        "jev_error": jev_error,
+        "chosen_text": "\n\n".join(p["chosen_text"] for p in out_pages),
+    }, indent=2, ensure_ascii=False)
+
+
+def _clean_mini(text: str, prompt: str) -> str:
+    """Drop a prompt echo some crops produce, e.g. 'Output only the text:'."""
+    text = (text or "").strip()
+    for marker in (prompt, "Output only the text:", "Output only the content:", "Output only the table:", "Output only the formula:"):
+        if marker and text.startswith(marker):
+            text = text[len(marker):].lstrip(" :\n")
+    return text.strip()
+
+
+def _dedupe_plain(text: str) -> str:
+    """Drop repeated non-HTML lines (overlapping layout blocks cause these)."""
+    seen, out = set(), []
+    for line in text.splitlines():
+        key = re.sub(r"\s+", " ", line).strip().lower()
+        if line.lstrip().startswith("<") or not key:
+            out.append(line); continue
+        if key in seen:
+            continue
+        seen.add(key); out.append(line)
+    return "\n".join(out)
 
 
 def _useful(text: str) -> bool:
@@ -329,31 +337,38 @@ def _useful(text: str) -> bool:
 
 @mcp.tool()
 def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
-    """Region-level consensus: Indra layout blocks -> crop -> Indra + MiniCPM candidates
-    -> Jev score per region -> assemble the winners in reading order.
+    """Region-level consensus across all pages.
+
+    Indra layout blocks -> crop -> Indra + MiniCPM candidates -> Jev score per
+    region -> assemble winners in reading order, page by page.
 
     Args:
         path: absolute path to an image or PDF on the MCP host.
         mode: Indra mode (auto | ocr | text).
-        max_regions: safety cap on scored blocks.
+        max_regions: total blocks scored across all pages.
     """
     payload = json.loads(ocr_document(path=path, mode=mode))
-    page = payload["pages"][0]
-    blocks = [b for b in (page.get("blocks") or []) if b.get("bbox") and b.get("text")]
-    blocks = blocks[:max_regions]
-    image = _page_pil(path)
-
-    items = []
-    candidates = []
-    for block in blocks:
-        label = block.get("label") or "Text"
-        prompt = REGION_PROMPTS.get(label, "Transcribe this region as Markdown. Output only the content.")
-        original = _crop_b64(image, block["bbox"])
-        indra_text = block.get("text") or ""
-        mini_text = _mini_ocr_b64(original, prompt)
-        candidates.append({"label": label, "bbox": block["bbox"], "indra": indra_text, "minicpm": mini_text})
-        items.append({"original_image": original, "render_image": _render_candidate(indra_text), "ocr_text": indra_text})
-        items.append({"original_image": original, "render_image": _render_candidate(mini_text), "ocr_text": mini_text})
+    pils = _page_pils(path)
+    items, candidates, page_marks = [], [], []
+    budget = max_regions
+    for pidx, page in enumerate(payload["pages"]):
+        blocks = [b for b in (page.get("blocks") or []) if b.get("bbox") and b.get("text")]
+        blocks = blocks[: max(0, budget)]
+        budget -= len(blocks)
+        image = pils[pidx] if pidx < len(pils) else pils[-1]
+        page_start = len(candidates)
+        for block in blocks:
+            label = block.get("label") or "Text"
+            prompt = REGION_PROMPTS.get(label, "Transcribe this region as Markdown. Output only the content.")
+            original = _crop_b64(image, block["bbox"])
+            indra_text = block.get("text") or ""
+            mini_text = _clean_mini(_mini_ocr_b64(original, prompt), prompt)
+            candidates.append({"page": pidx + 1, "label": label, "bbox": block["bbox"], "indra": indra_text, "minicpm": mini_text})
+            items.append({"original_image": original, "render_image": _render_candidate(indra_text), "ocr_text": indra_text})
+            items.append({"original_image": original, "render_image": _render_candidate(mini_text), "ocr_text": mini_text})
+        page_marks.append((pidx + 1, page_start, len(candidates)))
+        if budget <= 0:
+            break
 
     scores = [None] * len(items)
     jev_error = None
@@ -366,7 +381,6 @@ def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
             jev_error = str(exc)[:200]
 
     regions = []
-    assembled = []
     for i, candidate in enumerate(candidates):
         s_indra, s_mini = scores[2 * i], scores[2 * i + 1]
         chosen = "indra"
@@ -382,15 +396,22 @@ def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
         top = max([x for x in (s_indra, s_mini) if x is not None], default=None)
         regions.append({**candidate, "jev_scores": {"indra": s_indra, "minicpm": s_mini},
                         "chosen": chosen, "text": text, "needs_review": top is None or top < 0.5})
-        if text.strip():
-            assembled.append(text.strip())
+
+    pages_out = []
+    for pnum, start, stop in page_marks:
+        page_regions = regions[start:stop]
+        pages_out.append({
+            "page": pnum,
+            "regions": page_regions,
+            "markdown": _dedupe_plain("\n\n".join(r["text"].strip() for r in page_regions if r["text"].strip())),
+        })
 
     return json.dumps({
         "path": path,
-        "pages": len(payload["pages"]),
+        "pages": pages_out,
         "regions": regions,
         "jev_error": jev_error,
-        "markdown": "\n\n".join(assembled),
+        "markdown": "\n\n".join(p["markdown"] for p in pages_out),
     }, indent=2, ensure_ascii=False)
 
 
