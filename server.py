@@ -249,17 +249,20 @@ def _pil_png(image: Image.Image) -> bytes:
 
 
 @mcp.tool()
-def ocr_consensus(path: str, mode: str = "auto") -> str:
+def ocr_consensus(path: str, mode: str = "auto", max_pages: int = 0) -> str:
     """Run Indra + MiniCPM-OCR per page, score both candidates with Jev.
 
     Args:
         path: absolute path to an image or PDF on the MCP host.
         mode: Indra mode (auto | ocr | text).
+        max_pages: 0 = all pages.
 
     Returns per-page models, Jev scores and the chosen text, plus an assembled
     markdown document. Without Jev the texts are still returned.
     """
     payload = json.loads(ocr_document(path=path, mode=mode))
+    if max_pages:
+        payload["pages"] = payload["pages"][:max_pages]
     page_b64s = _page_b64_list(path)
     pages = []
     items = []

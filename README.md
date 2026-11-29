@@ -29,7 +29,7 @@ agreement and the lines unique to each engine so disagreements stay visible.
 |---|---|---|
 | `ocr_document` | **Indra OCR** (Datalab) | CPU/ONNX. Markdown, plain text, line boxes, layout blocks, reading order. |
 | `ocr_document_minicpm` | **MiniCPM-OCR 1.0** (OpenBMB) | Image → markdown via a llama.cpp server. |
-| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on **every page**, renders both candidates, scores with Jev, returns the winner per page and an assembled document. |
+| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on **every page** (or `max_pages`), renders both candidates, scores with Jev, returns the winner per page and an assembled document. |
 | `ocr_regions` | Indra blocks + MiniCPM + **MiniCPM-OCR-Jev** | **Region-level, every page**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles winners in reading order. |
 
 All tools take an **absolute path on the MCP host**. PDFs are supported by
@@ -180,6 +180,20 @@ the RX 9070 XT setup:
 
 So for whole documents use `ocr_consensus`; use `ocr_regions` when you
 specifically want to compare candidates for table/field blocks.
+
+## Tested: real 19-page PDF (first 6 pages)
+
+`/usr/share/doc/shared-mime-info/shared-mime-info-spec.pdf`, `max_pages=6`:
+
+* `ocr_consensus`: **38.2 s**, all six pages produced text. Jev chose MiniCPM
+  on pages 1, 2, 5, 6 and Indra on pages 3–4. Pages 3–6 were flagged
+  `needs_review` because the winning score was below 0.5.
+* `ocr_regions` on page 1 (`max_regions=10`): **18.0 s**, but the assembled text
+  was fragmentary and included a prompt echo. Dense specification pages have
+  many tight, overlapping Indra blocks; page-level consensus is the better tool
+  there.
+
+Use `max_pages` to bound cost on long documents.
 
 ## Limitations
 
