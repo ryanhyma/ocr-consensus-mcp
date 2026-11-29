@@ -163,9 +163,12 @@ output is fast but too low-fidelity to win Jev scoring on dense pages.
 4. Both candidates are rendered and scored against the crop with Jev.
 5. The higher-scoring candidate is kept; winners are assembled in block order.
 
-Each region also carries `needs_review: true` when the winning Jev score is below
-0.5. A non-alphanumeric candidate (e.g. `...`) falls back to the other engine
-when that one has real text.
+Each region carries `needs_review: true` when the selected text is a fallback
+(the discarded candidate's score is not used for the returned text), when the
+selected text is unusable, or when its own Jev score is missing or below
+`OCR_REVIEW_THRESHOLD` (default 0.5). A non-alphanumeric candidate (e.g. `...`)
+falls back to another engine when that one has real text — and that fallback is
+always flagged for review.
 
 Example on the invoice probe: the table block went to MiniCPM (`0.051` vs Indra
 `0.019`), the date block went to Indra, and the assembled markdown has a clean
