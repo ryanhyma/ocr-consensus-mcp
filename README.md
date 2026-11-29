@@ -208,6 +208,10 @@ regions were a date line (0.0431 vs 0.0433) and a form text line (0.1922 vs
 and spacing (`INVOICE#A-1042`, `124.50`), which Jev penalises. Treat Mirage as a
 fast detector/describer and a third opinion, not a consensus winner.
 
+Closeness: its best page reached **0.67%** of the winning score; its two closest
+regions were 99.5% (invoice date, gap 0.0002) and 98.5% (form text line, gap
+0.0029) — ties inside Jev noise. Every other region was below ~4.5%.
+
 ## Limitations
 
 * Region-level scoring depends on Indra's block segmentation. Different layout
