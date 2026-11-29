@@ -1,0 +1,274 @@
+"""ocr-consensus-mcp — one MCP server, several OCR engines, Jev-scored consensus.
+
+Engines:
+  * Indra OCR (Datalab) — ONNX, CPU, layout + markdown
+  * MiniCPM-OCR 1.0 (OpenBMB) — served by llama.cpp, image -> markdown
+  * MiniCPM-OCR Jev (OpenBMB) — 2B correctness scorer, served by llama.cpp
+    behind its official score service
+
+The server is intentionally thin: it normalises file paths, calls the engines,
+and returns JSON. Model processes are separate, so any of them can run on CPU
+or GPU and can be swapped without restarting the MCP server.
+"""
+
+from __future__ import annotations
+
+import base64
+import difflib
+import io
+import json
+import mimetypes
+import os
+import re
+
+import httpx
+import indra_ocr
+from mcp.server.mcpserver import MCPServer
+from PIL import Image, ImageDraw, ImageFont
+
+MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
+MCP_PORT = int(os.environ.get("MCP_PORT", "8936"))
+
+MINICPM_URL = os.environ.get(
+    "MINICPM_OCR_URL", "http://127.0.0.1:8091/v1/chat/completions"
+)
+JEV_URL = os.environ.get("JEV_URL", "http://127.0.0.1:18501/v1/score")
+MINICPM_MODEL = os.environ.get("MINICPM_OCR_MODEL", "MiniCPM-OCR")
+INDRA_THREADS = int(os.environ.get("INDRA_THREADS", "0")) or (os.cpu_count() or 4)
+RENDER_FONT = os.environ.get(
+    "OCR_RENDER_FONT",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+)
+
+DEFAULT_MINI_PROMPT = (
+    "Convert the document to Markdown. Preserve tables as HTML and formulas "
+    "as LaTeX. Output only the content."
+)
+
+mcp = MCPServer(
+    "ocr-consensus-mcp",
+    version="0.1.0",
+    instructions=(
+        "Multi-engine OCR with a Jev-scored consensus. "
+        "`ocr_document` runs Indra OCR (CPU, layout + markdown). "
+        "`ocr_document_minicpm` runs MiniCPM-OCR via llama.cpp. "
+        "`ocr_consensus` runs both, scores each candidate with MiniCPM-OCR-Jev, "
+        "and returns the winner plus the score for each engine. "
+        "All tools take an absolute path on the MCP host."
+    ),
+)
+
+
+# --------------------------------------------------------------------------- #
+# Indra OCR
+# --------------------------------------------------------------------------- #
+@mcp.tool()
+def ocr_document(
+    path: str,
+    mode: str = "auto",
+    dpi: int = 200,
+    max_pages: int = 0,
+    math: bool = False,
+) -> str:
+    """OCR a local image or PDF with Indra OCR (CPU, ONNX).
+
+    Args:
+        path: absolute path to an image or PDF on the MCP host.
+        mode: auto | ocr | text. `auto` uses a PDF text layer where it passes checks.
+        dpi: render resolution for PDFs (default 200).
+        max_pages: 0 means all pages.
+        math: write math as inline LaTeX (slower).
+    """
+    conv = indra_ocr.load(threads=INDRA_THREADS, dpi=dpi, mode=mode, math=math)
+    pages = []
+    for i, page in conv.convert(path, max_pages=max_pages or 100000):
+        pages.append(
+            {
+                "page": i + 1,
+                "source": page.source,
+                "markdown": page.markdown,
+                "text": page.text,
+                "lines": [
+                    {"box": list(line.box), "text": line.text, "conf": line.conf}
+                    for line in page.lines
+                ],
+                "blocks": page.blocks,
+                "rotation": page.rotation,
+                "timings": page.timings,
+            }
+        )
+    return json.dumps({"path": path, "pages": pages}, indent=2, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# MiniCPM-OCR
+# --------------------------------------------------------------------------- #
+@mcp.tool()
+def ocr_document_minicpm(
+    path: str,
+    prompt: str = DEFAULT_MINI_PROMPT,
+    max_tokens: int = 1024,
+) -> str:
+    """OCR a local image with MiniCPM-OCR 1.0 through a llama.cpp server.
+
+    Args:
+        path: absolute path to an image on the MCP host.
+        prompt: instruction sent with the image.
+        max_tokens: output cap.
+    """
+    mime = mimetypes.guess_type(path)[0] or "image/png"
+    data = base64.b64encode(open(path, "rb").read()).decode()
+    body = {
+        "model": MINICPM_MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{data}"},
+                    },
+                ],
+            }
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    }
+    response = httpx.post(MINICPM_URL, json=body, timeout=300)
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"].get("content", "")
+
+
+# --------------------------------------------------------------------------- #
+# Consensus + Jev
+# --------------------------------------------------------------------------- #
+def _norm_lines(text: str) -> list[str]:
+    out = []
+    for line in text.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def _render_candidate(text: str, width: int = 1000, height: int = 1400) -> str:
+    """Render candidate OCR text to a white page, for Jev's render input."""
+    image = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype(RENDER_FONT, 20)
+    except Exception:
+        font = ImageFont.load_default()
+
+    max_chars = 95
+    lines: list[str] = []
+    for line in text.splitlines():
+        while len(line) > max_chars:
+            lines.append(line[:max_chars])
+            line = line[max_chars:]
+        lines.append(line)
+
+    draw.multiline_text(
+        (24, 24), "\n".join(lines), fill="black", font=font, spacing=6
+    )
+    buf = io.BytesIO()
+    image.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _page_image(path: str) -> str:
+    """Base64 of the first page/image, without a data: prefix (Jev contract)."""
+    if path.lower().endswith(
+        (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+    ):
+        return base64.b64encode(open(path, "rb").read()).decode()
+
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(path)
+    page = pdf[0]
+    buf = io.BytesIO()
+    page.render(scale=2).to_pil().save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@mcp.tool()
+def ocr_consensus(path: str, mode: str = "auto") -> str:
+    """Run Indra + MiniCPM-OCR, score both candidates with Jev, return the winner.
+
+    Args:
+        path: absolute path to an image or PDF on the MCP host.
+        mode: Indra mode (auto | ocr | text).
+
+    Returns JSON with each engine's text, line agreement, Jev scores, the chosen
+    engine and its text. If the Jev service is unreachable, both texts are still
+    returned and `jev_scores.error` explains why the choice was not made.
+    """
+    indra_payload = json.loads(ocr_document(path=path, mode=mode))
+    indra_text = "\n".join(page["markdown"] for page in indra_payload["pages"])
+    minicpm_text = ocr_document_minicpm(path=path)
+
+    a, b = _norm_lines(indra_text), _norm_lines(minicpm_text)
+    matcher = difflib.SequenceMatcher(None, a, b)
+    common: list[str] = []
+    for block in matcher.get_matching_blocks():
+        common.extend(b[block.b : block.b + block.size])
+    only_a = [line for line in a if line not in set(b)]
+    only_b = [line for line in b if line not in set(a)]
+
+    jev: dict | None = None
+    chosen: str | None = None
+    try:
+        original = _page_image(path)
+        body = {
+            "items": [
+                {
+                    "original_image": original,
+                    "render_image": _render_candidate(indra_text),
+                    "ocr_text": indra_text,
+                },
+                {
+                    "original_image": original,
+                    "render_image": _render_candidate(minicpm_text),
+                    "ocr_text": minicpm_text,
+                },
+            ]
+        }
+        response = httpx.post(JEV_URL, json=body, timeout=300)
+        response.raise_for_status()
+        scores = [item.get("prob_1") for item in response.json().get("results", [])]
+        jev = {"indra": scores[0], "minicpm": scores[1]}
+        if scores[0] is not None and scores[1] is not None:
+            chosen = "indra" if scores[0] >= scores[1] else "minicpm"
+    except Exception as exc:  # the engines still return useful text without Jev
+        jev = {"error": str(exc)[:200]}
+
+    texts = {"indra": indra_text, "minicpm": minicpm_text}
+    return json.dumps(
+        {
+            "path": path,
+            "models": texts,
+            "agreement": round(matcher.ratio(), 3),
+            "consensus_lines": common,
+            "only_indra": only_a,
+            "only_minicpm": only_b,
+            "jev_scores": jev,
+            "chosen": chosen,
+            "chosen_text": texts.get(chosen) if chosen else None,
+            "note": (
+                "Jev scores whole-page candidates here. Region-level scoring "
+                "(layout crop -> candidates -> render -> score) is stricter."
+            ),
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+def main() -> None:
+    mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)
+
+
+if __name__ == "__main__":
+    main()

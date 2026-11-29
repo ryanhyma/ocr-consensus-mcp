@@ -1,0 +1,7 @@
+.venv/
+.venv-score/
+__pycache__/
+*.pyc
+models/
+*.gguf
+.env
