@@ -198,6 +198,16 @@ specifically want to compare candidates for table/field blocks.
 
 Use `max_pages` to bound cost on long documents.
 
+### Mirage as a third candidate
+
+Across 8 pages in 5 documents (invoice, form, handwriting, a 3-page spec,
+a 2-page printer manual) and 12 scored regions, **Mirage never won a page or a
+region**. On pages it sat **97–100% below** the winning Jev score; its closest
+regions were a date line (0.0431 vs 0.0433) and a form text line (0.1922 vs
+0.1951), but most regions were far lower. Its sparse line output lacks layout
+and spacing (`INVOICE#A-1042`, `124.50`), which Jev penalises. Treat Mirage as a
+fast detector/describer and a third opinion, not a consensus winner.
+
 ## Limitations
 
 * Region-level scoring depends on Indra's block segmentation. Different layout
