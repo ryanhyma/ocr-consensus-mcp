@@ -322,6 +322,11 @@ def ocr_consensus(path: str, mode: str = "auto") -> str:
     )
 
 
+def _useful(text: str) -> bool:
+    text = (text or "").strip()
+    return len(text) >= 2 and any(ch.isalnum() for ch in text)
+
+
 @mcp.tool()
 def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
     """Region-level consensus: Indra layout blocks -> crop -> Indra + MiniCPM candidates
@@ -369,8 +374,14 @@ def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
             chosen = "minicpm"
         elif s_indra is None and s_mini is not None:
             chosen = "minicpm"
+        if not _useful(candidate[chosen]):
+            other = "minicpm" if chosen == "indra" else "indra"
+            if _useful(candidate[other]):
+                chosen = other
         text = candidate[chosen]
-        regions.append({**candidate, "jev_scores": {"indra": s_indra, "minicpm": s_mini}, "chosen": chosen, "text": text})
+        top = max([x for x in (s_indra, s_mini) if x is not None], default=None)
+        regions.append({**candidate, "jev_scores": {"indra": s_indra, "minicpm": s_mini},
+                        "chosen": chosen, "text": text, "needs_review": top is None or top < 0.5})
         if text.strip():
             assembled.append(text.strip())
 

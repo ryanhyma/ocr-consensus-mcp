@@ -160,6 +160,10 @@ chosen — matching the visibly cleaner output.
 4. Both candidates are rendered and scored against the crop with Jev.
 5. The higher-scoring candidate is kept; winners are assembled in block order.
 
+Each region also carries `needs_review: true` when the winning Jev score is below
+0.5. A non-alphanumeric candidate (e.g. `...`) falls back to the other engine
+when that one has real text.
+
 Example on the invoice probe: the table block went to MiniCPM (`0.051` vs Indra
 `0.019`), the date block went to Indra, and the assembled markdown has a clean
 HTML table.
