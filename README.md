@@ -29,7 +29,8 @@ agreement and the lines unique to each engine so disagreements stay visible.
 |---|---|---|
 | `ocr_document` | **Indra OCR** (Datalab) | CPU/ONNX. Markdown, plain text, line boxes, layout blocks, reading order. |
 | `ocr_document_minicpm` | **MiniCPM-OCR 1.0** (OpenBMB) | Image → markdown via a llama.cpp server. |
-| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both, renders both candidates, scores with Jev, returns the winner. |
+| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on the whole page, renders both candidates, scores with Jev, returns the winner. |
+| `ocr_regions` | Indra blocks + MiniCPM + **MiniCPM-OCR-Jev** | **Region-level**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles the winners in reading order. |
 
 All tools take an **absolute path on the MCP host**. PDFs are supported by
 `ocr_document` and `ocr_consensus` (first page is scored).
@@ -149,12 +150,25 @@ Tools appear as `ocr_document_mcp_ocr`, `ocr_document_minicpm_mcp_ocr`, and
 The Jev scores in that test were **Indra 0.055, MiniCPM 0.869**, so MiniCPM was
 chosen — matching the visibly cleaner output.
 
+## Region-level consensus
+
+`ocr_regions` uses Indra's layout blocks as the region set:
+
+1. Indra returns blocks with `label` and `bbox` in reading order.
+2. Each block is cropped from the page image.
+3. Indra's block text and a MiniCPM-OCR reading of the crop are the two candidates.
+4. Both candidates are rendered and scored against the crop with Jev.
+5. The higher-scoring candidate is kept; winners are assembled in block order.
+
+Example on the invoice probe: the table block went to MiniCPM (`0.051` vs Indra
+`0.019`), the date block went to Indra, and the assembled markdown has a clean
+HTML table.
+
 ## Limitations
 
-* Jev is currently applied to **whole pages**. The published Jev workflow scores
-  **regions**: run layout detection, crop each region, get candidates, render,
-  score, then assemble winners in reading order. Region-level scoring is
-  stricter and is the natural next step.
+* Region-level scoring depends on Indra's block segmentation. Different layout
+  detectors may produce different regions, and candidates must share the crop.
+* `ocr_regions` currently uses the first page of a PDF.
 * Candidate rendering uses a plain white page and one font. Jev's scores depend
   on the render, so a different font stack changes scores.
 * The MCP server reads host paths. LibreChat uploads live inside its container;

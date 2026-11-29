@@ -47,7 +47,7 @@ DEFAULT_MINI_PROMPT = (
 
 mcp = MCPServer(
     "ocr-consensus-mcp",
-    version="0.1.0",
+    version="0.2.0",
     instructions=(
         "Multi-engine OCR with a Jev-scored consensus. "
         "`ocr_document` runs Indra OCR (CPU, layout + markdown). "
@@ -140,6 +140,36 @@ def ocr_document_minicpm(
     return response.json()["choices"][0]["message"].get("content", "")
 
 
+def _mini_ocr_b64(image_b64: str, prompt: str, max_tokens: int = 1024) -> str:
+    body = {
+        "model": MINICPM_MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image_b64}"},
+                    },
+                ],
+            }
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    }
+    response = httpx.post(MINICPM_URL, json=body, timeout=300)
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"].get("content", "")
+
+
+REGION_PROMPTS = {
+    "Table": "Extract this table as HTML. Preserve rows and columns. Output only the table.",
+    "Formula": "Transcribe the formula as LaTeX. Output only the formula.",
+    "Section-Header": "Transcribe this heading exactly. Output only the text.",
+}
+
+
 # --------------------------------------------------------------------------- #
 # Consensus + Jev
 # --------------------------------------------------------------------------- #
@@ -174,6 +204,32 @@ def _render_candidate(text: str, width: int = 1000, height: int = 1400) -> str:
     )
     buf = io.BytesIO()
     image.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _page_pil(path: str) -> Image.Image:
+    """First page/image as a PIL image."""
+    if path.lower().endswith(
+        (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
+    ):
+        return Image.open(path).convert("RGB")
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(path)
+    return pdf[0].render(scale=2).to_pil().convert("RGB")
+
+
+def _crop_b64(image: Image.Image, bbox: list[float], pad: int = 6) -> str:
+    x0, y0, x1, y1 = bbox
+    box = (
+        max(0, int(x0) - pad),
+        max(0, int(y0) - pad),
+        min(image.width, int(x1) + pad),
+        min(image.height, int(y1) + pad),
+    )
+    crop = image.crop(box)
+    buf = io.BytesIO()
+    crop.save(buf, "PNG")
     return base64.b64encode(buf.getvalue()).decode()
 
 
@@ -264,6 +320,67 @@ def ocr_consensus(path: str, mode: str = "auto") -> str:
         indent=2,
         ensure_ascii=False,
     )
+
+
+@mcp.tool()
+def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
+    """Region-level consensus: Indra layout blocks -> crop -> Indra + MiniCPM candidates
+    -> Jev score per region -> assemble the winners in reading order.
+
+    Args:
+        path: absolute path to an image or PDF on the MCP host.
+        mode: Indra mode (auto | ocr | text).
+        max_regions: safety cap on scored blocks.
+    """
+    payload = json.loads(ocr_document(path=path, mode=mode))
+    page = payload["pages"][0]
+    blocks = [b for b in (page.get("blocks") or []) if b.get("bbox") and b.get("text")]
+    blocks = blocks[:max_regions]
+    image = _page_pil(path)
+
+    items = []
+    candidates = []
+    for block in blocks:
+        label = block.get("label") or "Text"
+        prompt = REGION_PROMPTS.get(label, "Transcribe this region as Markdown. Output only the content.")
+        original = _crop_b64(image, block["bbox"])
+        indra_text = block.get("text") or ""
+        mini_text = _mini_ocr_b64(original, prompt)
+        candidates.append({"label": label, "bbox": block["bbox"], "indra": indra_text, "minicpm": mini_text})
+        items.append({"original_image": original, "render_image": _render_candidate(indra_text), "ocr_text": indra_text})
+        items.append({"original_image": original, "render_image": _render_candidate(mini_text), "ocr_text": mini_text})
+
+    scores = [None] * len(items)
+    jev_error = None
+    if items:
+        try:
+            response = httpx.post(JEV_URL, json={"items": items}, timeout=300)
+            response.raise_for_status()
+            scores = [x.get("prob_1") for x in response.json().get("results", [])]
+        except Exception as exc:
+            jev_error = str(exc)[:200]
+
+    regions = []
+    assembled = []
+    for i, candidate in enumerate(candidates):
+        s_indra, s_mini = scores[2 * i], scores[2 * i + 1]
+        chosen = "indra"
+        if s_mini is not None and s_indra is not None and s_mini > s_indra:
+            chosen = "minicpm"
+        elif s_indra is None and s_mini is not None:
+            chosen = "minicpm"
+        text = candidate[chosen]
+        regions.append({**candidate, "jev_scores": {"indra": s_indra, "minicpm": s_mini}, "chosen": chosen, "text": text})
+        if text.strip():
+            assembled.append(text.strip())
+
+    return json.dumps({
+        "path": path,
+        "pages": len(payload["pages"]),
+        "regions": regions,
+        "jev_error": jev_error,
+        "markdown": "\n\n".join(assembled),
+    }, indent=2, ensure_ascii=False)
 
 
 def main() -> None:
