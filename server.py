@@ -335,11 +335,7 @@ def ocr_consensus(path: str, mode: str = "auto", max_pages: int = 0) -> str:
     out_pages = []
     for i, page in enumerate(pages):
         vals = {"indra": scores[3 * i], "minicpm": scores[3 * i + 1], "mirage": scores[3 * i + 2]}
-        chosen = max(vals, key=lambda k: vals[k] if vals[k] is not None else -1)
-        if not _useful(page[chosen]):
-            for other in ("minicpm", "mirage", "indra"):
-                if other != chosen and _useful(page[other]):
-                    chosen = other; break
+        chosen, chosen_score, needs_review = _choose_candidate(page, vals)
         a, b = _norm_lines(page["indra"]), _norm_lines(page["minicpm"])
         matcher = difflib.SequenceMatcher(None, a, b)
         out_pages.append({
@@ -347,8 +343,9 @@ def ocr_consensus(path: str, mode: str = "auto", max_pages: int = 0) -> str:
             "agreement": round(matcher.ratio(), 3),
             "jev_scores": vals,
             "chosen": chosen,
+            "chosen_score": chosen_score,
             "chosen_text": page[chosen],
-            "needs_review": max([v for v in vals.values() if v is not None], default=0) < 0.5,
+            "needs_review": needs_review,
         })
     return json.dumps({
         "path": path,
@@ -383,6 +380,35 @@ def _dedupe_plain(text: str) -> str:
 def _useful(text: str) -> bool:
     text = (text or "").strip()
     return len(text) >= 2 and any(ch.isalnum() for ch in text)
+
+
+REVIEW_THRESHOLD = float(os.environ.get("OCR_REVIEW_THRESHOLD", "0.5"))
+
+
+def _choose_candidate(texts: dict[str, str], scores: dict[str, float | None]) -> tuple[str, float | None, bool]:
+    """Pick the best-scoring usable candidate, and decide whether it needs review.
+
+    A fallback to different text always needs review, even if the discarded
+    candidate had a high score: the score belongs to the text that was thrown
+    away, not the text that is returned. The returned text also needs review if
+    its own score is missing or below the threshold.
+    """
+    chosen = max(scores, key=lambda k: scores[k] if scores[k] is not None else -1.0)
+    fallback = False
+    if not _useful(texts.get(chosen, "")):
+        for other in ("minicpm", "mirage", "indra"):
+            if other != chosen and _useful(texts.get(other, "")):
+                chosen = other
+                fallback = True
+                break
+    chosen_score = scores.get(chosen)
+    needs_review = (
+        fallback
+        or not _useful(texts.get(chosen, ""))
+        or chosen_score is None
+        or chosen_score < REVIEW_THRESHOLD
+    )
+    return chosen, chosen_score, needs_review
 
 
 @mcp.tool()
@@ -427,14 +453,10 @@ def ocr_regions(path: str, mode: str = "auto", max_regions: int = 32) -> str:
     regions = []
     for i, candidate in enumerate(candidates):
         vals = {"indra": scores[3 * i], "minicpm": scores[3 * i + 1], "mirage": scores[3 * i + 2]}
-        chosen = max(vals, key=lambda k: vals[k] if vals[k] is not None else -1)
-        if not _useful(candidate[chosen]):
-            for other in ("minicpm", "mirage", "indra"):
-                if other != chosen and _useful(candidate[other]):
-                    chosen = other; break
-        top = max([v for v in vals.values() if v is not None], default=None)
+        chosen, chosen_score, needs_review = _choose_candidate(candidate, vals)
         regions.append({**candidate, "jev_scores": vals, "chosen": chosen,
-                        "text": candidate[chosen], "needs_review": top is None or top < 0.5})
+                        "chosen_score": chosen_score, "text": candidate[chosen],
+                        "needs_review": needs_review})
 
     pages_out = []
     for pnum, start_i, stop in page_marks:
