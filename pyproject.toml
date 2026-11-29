@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ocr-consensus-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server that runs Indra OCR and MiniCPM-OCR, then uses MiniCPM-OCR-Jev to pick the better candidate"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
@@ -15,6 +15,7 @@ dependencies = [
   "httpx>=0.27",
   "pillow>=10",
   "pypdfium2>=4",
+  "cactus-compute>=4.2.7",
 ]
 
 [project.scripts]

@@ -29,8 +29,9 @@ agreement and the lines unique to each engine so disagreements stay visible.
 |---|---|---|
 | `ocr_document` | **Indra OCR** (Datalab) | CPU/ONNX. Markdown, plain text, line boxes, layout blocks, reading order. |
 | `ocr_document_minicpm` | **MiniCPM-OCR 1.0** (OpenBMB) | Image → markdown via a llama.cpp server. |
-| `ocr_consensus` | Indra + MiniCPM + **MiniCPM-OCR-Jev** | Runs both on **every page** (or `max_pages`), renders both candidates, scores with Jev, returns the winner per page and an assembled document. |
-| `ocr_regions` | Indra blocks + MiniCPM + **MiniCPM-OCR-Jev** | **Region-level, every page**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles winners in reading order. |
+| `ocr_document_mirage` | **Cactus Mirage** | 51M / ~22 MB vision model, CPU, scene + OCR lines + boxes. Fast (~0.6 s), lower-fidelity text. |
+| `ocr_consensus` | Indra + MiniCPM + Mirage + **MiniCPM-OCR-Jev** | Runs both on **every page** (or `max_pages`), renders both candidates, scores with Jev, returns the winner per page and an assembled document. |
+| `ocr_regions` | Indra blocks + MiniCPM + Mirage + **MiniCPM-OCR-Jev** | **Region-level, every page**: crops each layout block, gets Indra + MiniCPM candidates, scores each pair with Jev, assembles winners in reading order. |
 
 All tools take an **absolute path on the MCP host**. PDFs are supported by
 `ocr_document` and `ocr_consensus` (first page is scored).
@@ -42,6 +43,7 @@ All tools take an **absolute path on the MCP host**. PDFs are supported by
   MiniCPM-OCR-Jev decision-model support (the `decision model type:
   openbmb-minicpm-ocr-jev` log line must appear). `b12628` works.
 * Models:
+  * `Cactus-Compute/mirage` (installed by `cactus-compute`, about 22 MB)
   * `openbmb/MiniCPM-OCR-1.0-gguf` → `MiniCPM-OCR-1_0-Q4_K_M.gguf` + `mmproj-model-f16-4x.gguf`
   * `openbmb/MiniCPM-OCR-Jev-gguf` → `MiniCPM-OCR-Jev-Q4_K_M.gguf` + `mmproj-model-f16.gguf`
   * Indra models download automatically on first use (~76 MB)
@@ -147,8 +149,9 @@ Tools appear as `ocr_document_mcp_ocr`, `ocr_document_minicpm_mcp_ocr`, and
 | Jev (2 candidates) | 0.8 s | 2.9 s |
 | `ocr_consensus` | ~2.6 s | ~5 s |
 
-The Jev scores in that test were **Indra 0.055, MiniCPM 0.869**, so MiniCPM was
-chosen — matching the visibly cleaner output.
+The Jev scores in that test were **Indra 0.055, MiniCPM 0.869, Mirage 0.001**,
+so MiniCPM was chosen — matching the visibly cleaner output. Mirage's line
+output is fast but too low-fidelity to win Jev scoring on dense pages.
 
 ## Region-level consensus
 
